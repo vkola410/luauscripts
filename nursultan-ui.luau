@@ -178,10 +178,34 @@ function Library:CreateWindow(settings)
     }, searchBox)
     searchInput:GetPropertyChangedSignal("Text"):Connect(function()
         local query = searchInput.Text:lower()
-        for _, item in ipairs(W.RegisteredRows) do
-            if item.Frame then
-                item.Frame.Visible = (query == "" or string.find(item.Name, query, 1, true)) and true or false
+        if query == "" then
+            for _, row in ipairs(W.RegisteredRows) do
+                if row.Frame then row.Frame.Visible = true end
             end
+            local activePage = W.ActivePage
+            if not activePage then
+                for pName in pairs(W.Pages) do activePage = pName break end
+            end
+            for pName, pFrame in pairs(W.Pages) do
+                pFrame.Visible = (pName == activePage)
+            end
+            return
+        end
+        local pageHasMatch, firstWithMatch = {}, nil
+        for _, row in ipairs(W.RegisteredRows) do
+            local match = row.Name and string.find(row.Name, query, 1, true) ~= nil
+            if row.Frame then row.Frame.Visible = match == true end
+            if match and row.Page then
+                pageHasMatch[row.Page] = true
+                if not firstWithMatch then firstWithMatch = row.Page end
+            end
+        end
+        local displayPage = W.ActivePage
+        if not pageHasMatch[displayPage] and firstWithMatch then
+            displayPage = firstWithMatch
+        end
+        for pName, pFrame in pairs(W.Pages) do
+            pFrame.Visible = (pName == displayPage)
         end
     end)
     W.SearchInput = searchInput
@@ -318,6 +342,7 @@ function Library:AddSidebarItem(name, iconId, default, order)
 end
 
 function Library:SwitchPage(name)
+    self.ActivePage = name
     self:CloseAllPopups()
     for pageName, frame in pairs(self.Pages) do
         frame.Visible = (pageName == name)
@@ -352,6 +377,7 @@ function Library:AddCard(pageHandle, column, title, order)
         BackgroundColor3 = THEME.CardBg, BorderSizePixel = 0,
         LayoutOrder = order or 1,
     }, parent)
+    card:SetAttribute("PageName", pageHandle.Name)
     corner(card, 8); stroke(card, THEME.Border, 0.8)
     new("UIPadding", {
         PaddingTop = UDim.new(0, 11), PaddingBottom = UDim.new(0, 13),
@@ -428,7 +454,7 @@ function Library:AddToggle(card, title, description, default, _unused, callback,
     set(state, false)
 
     local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = row, Name = searchName })
+    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = card:GetAttribute("PageName") })
 
     return { Set = function(_, v) set(v, true) end, Get = function() return state end, Row = row }
 end
@@ -465,7 +491,8 @@ function Library:AddSlider(card, title, min, max, default, callback, id)
     local function update(x)
         local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
         value = math.floor(min + (max - min) * a + 0.5)
-        fill.Size = UDim2.new(a, 0, 1, 0)
+        local snapped = (max > min) and ((value - min) / (max - min)) or 0
+        fill.Size = UDim2.new(snapped, 0, 1, 0)
         valueLbl.Text = tostring(value)
         if callback then callback(value) end
     end
@@ -480,7 +507,7 @@ function Library:AddSlider(card, title, min, max, default, callback, id)
     end))
 
     local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = row, Name = searchName })
+    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = card:GetAttribute("PageName") })
 
     return {
         Get = function() return value end,
@@ -564,7 +591,7 @@ function Library:AddDropdown(card, title, options, default, callback, id)
     end)
 
     local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = row, Name = searchName })
+    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = card:GetAttribute("PageName") })
 
     return {
         Get = function() return handle.Value end,
@@ -585,7 +612,7 @@ function Library:AddButton(card, title, callback, id)
     btn.MouseButton1Click:Connect(function() if callback then task.spawn(callback) end end)
 
     local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = btn, Name = searchName })
+    table.insert(self.RegisteredRows, { Frame = btn, Name = searchName, Page = card:GetAttribute("PageName") })
 
     return { Instance = btn }
 end
@@ -625,7 +652,7 @@ function Library:AddColorPicker(card, title, default, callback, id)
     end)
 
     local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = row, Name = searchName })
+    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = card:GetAttribute("PageName") })
 
     return {
         Get = function() return currentHex end,
@@ -635,6 +662,7 @@ function Library:AddColorPicker(card, title, default, callback, id)
         Row = row,
     }
 end
+
 
 function Library:SetSetting(name, value)
     if name == "Keybind" and typeof(value) == "EnumItem" then
