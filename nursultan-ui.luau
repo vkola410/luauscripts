@@ -363,11 +363,19 @@ function Library:SwitchPage(name)
 end
 
 function Library:CloseAllPopups()
-    for popup, _ in pairs(self.OpenPopups) do
-        if popup and popup.Parent then popup:Destroy() end
+    local copy = {}
+    for popup, data in pairs(self.OpenPopups) do
+        copy[popup] = data
     end
     self.OpenPopups = {}
     self.ActiveDropdown = nil
+    for popup, data in pairs(copy) do
+        if type(data) == "table" and data.closeFn then
+            pcall(data.closeFn)
+        elseif popup and popup.Parent then
+            pcall(function() popup:Destroy() end)
+        end
+    end
 end
 
 function Library:AddCard(pageHandle, column, title, order)
@@ -488,14 +496,24 @@ function Library:AddSlider(card, title, min, max, default, callback, id)
     corner(fill, 5)
 
     local dragging = false
+
+    -- авто-детект шага: если min/max дробные, используем шаг 0.5
+    local useDecimals = (min % 1 ~= 0) or (max % 1 ~= 0)
+    local step = useDecimals and 0.5 or 1
+    local range = max - min
+
     local function update(x)
         local a = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
-        value = math.floor(min + (max - min) * a + 0.5)
-        local snapped = (max > min) and ((value - min) / (max - min)) or 0
+        local raw = min + range * a
+        value = math.floor(raw / step + 0.5) * step
+        if value < min then value = min end
+        if value > max then value = max end
+        local snapped = (range > 0) and ((value - min) / range) or 0
         fill.Size = UDim2.new(snapped, 0, 1, 0)
-        valueLbl.Text = tostring(value)
+        valueLbl.Text = useDecimals and string.format("%.1f", value) or tostring(math.floor(value + 0.5))
         if callback then callback(value) end
     end
+    
     bar.MouseButton1Down:Connect(function()
         dragging = true; update(UserInputService:GetMouseLocation().X)
     end)
@@ -618,14 +636,10 @@ function Library:AddButton(card, title, callback, id)
 end
 
 function Library:AddColorPicker(card, title, default, callback, id)
-    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 21), BackgroundTransparency = 1 }, card)
-    new("TextLabel", {
-        Size = UDim2.new(1, -70, 1, 0), BackgroundTransparency = 1,
-        Text = title or "", Font = Enum.Font.GothamMedium, TextSize = 11,
-        TextColor3 = THEME.TextPrimary, TextXAlignment = Enum.TextXAlignment.Left,
-    }, row)
+    local cardPage = card:GetAttribute("PageName")
+    local searchName = (id and id:lower()) or (title and title:lower()) or ""
 
-    local function toColor(hex)
+    local function hexToCol(hex)
         hex = (hex or "#FFFFFF"):gsub("#", "")
         if #hex < 6 then return Color3.new(1, 1, 1) end
         return Color3.new(
@@ -634,30 +648,256 @@ function Library:AddColorPicker(card, title, default, callback, id)
             (tonumber(hex:sub(5, 6), 16) or 255) / 255)
     end
 
-    local currentHex = default or "#FFFFFF"
-    local swatch = new("TextButton", {
-        Size = UDim2.new(0, 56, 0, 18), Position = UDim2.new(1, -56, 0.5, -9),
-        BackgroundColor3 = toColor(currentHex), Text = "", AutoButtonColor = false,
+    local row = new("Frame", { Size = UDim2.new(1, 0, 0, 21), BackgroundTransparency = 1 }, card)
+    new("TextLabel", {
+        Size = UDim2.new(1, -80, 1, 0), BackgroundTransparency = 1,
+        Text = title or "", Font = Enum.Font.GothamMedium, TextSize = 11,
+        TextColor3 = THEME.TextPrimary, TextXAlignment = Enum.TextXAlignment.Left,
     }, row)
-    corner(swatch, 4); stroke(swatch, THEME.Border, 0.8)
 
-    local presets = {"#FFFFFF","#FF5959","#FFA500","#FFFF00","#00FF00",
-                     "#00FFFF","#0000FF","#FF00FF","#FF33FF","#000000"}
-    local idx = 1
-    swatch.MouseButton1Click:Connect(function()
-        idx = idx % #presets + 1
-        currentHex = presets[idx]
-        swatch.BackgroundColor3 = toColor(currentHex)
-        if callback then callback(currentHex) end
-    end)
+    local preview = new("TextButton", {
+        Size = UDim2.new(0, 40, 0, 16), Position = UDim2.new(1, -60, 0.5, -8),
+        BackgroundColor3 = hexToCol(default), Text = "", AutoButtonColor = false,
+    }, row)
+    corner(preview, 3); stroke(preview, THEME.Border, 1)
 
-    local searchName = (id and id:lower()) or (title and title:lower()) or ""
-    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = card:GetAttribute("PageName") })
+    local hexLbl = new("TextLabel", {
+        Size = UDim2.new(0, 18, 1, 0), Position = UDim2.new(1, -18, 0, 0),
+        BackgroundTransparency = 1, Text = default:gsub("#", ""):sub(1, 3):upper(),
+        Font = Enum.Font.GothamBold, TextSize = 8, TextColor3 = THEME.TextMuted,
+    }, row)
+
+    local currentHex = default:gsub("#", ""):upper()
+    local popup = nil
+    local popupConnections = {}
+
+    local function closePopup()
+        for _, c in ipairs(popupConnections) do c:Disconnect() end
+        popupConnections = {}
+        if popup then
+            self.OpenPopups[popup] = nil
+            pcall(function() popup:Destroy() end)
+            popup = nil
+        end
+    end
+
+    local function parseHex(hex)
+        hex = hex:gsub("#", "")
+        if #hex ~= 6 then return nil end
+        local r = tonumber(hex:sub(1, 2), 16)
+        local g = tonumber(hex:sub(3, 4), 16)
+        local b = tonumber(hex:sub(5, 6), 16)
+        if not r or not g or not b then return nil end
+        return Color3.fromRGB(r, g, b)
+    end
+
+    local function calcPopupPos(anchor, size)
+        local absPos = anchor.AbsolutePosition
+        local absSize = anchor.AbsoluteSize
+        local viewport = workspace.CurrentCamera.ViewportSize
+        local px = absPos.X + absSize.X - size.X
+        local py = absPos.Y + absSize.Y + 4
+        if px < 0 then px = 0 end
+        if px + size.X > viewport.X then px = viewport.X - size.X end
+        if py + size.Y > viewport.Y then py = absPos.Y - size.Y - 4 end
+        if py < 0 then py = 0 end
+        return UDim2.fromOffset(px, py)
+    end
+
+    local function openPopup()
+        if popup then closePopup() return end
+        self:CloseAllPopups()
+
+        local POP_W, POP_H = 210, 200
+        popup = new("Frame", {
+            Size = UDim2.fromOffset(POP_W, POP_H),
+            BackgroundColor3 = THEME.PopupBg,
+            BorderSizePixel = 0, ZIndex = 10,
+        }, self.PopupGui)
+        corner(popup, 6); stroke(popup, THEME.BorderActive, 1)
+        popup.Position = calcPopupPos(preview, Vector2.new(POP_W, POP_H))
+
+        local hexBox = new("TextBox", {
+            Size = UDim2.new(1, -12, 0, 20), Position = UDim2.new(0, 6, 0, 6),
+            BackgroundColor3 = THEME.BadgeBg, Text = currentHex,
+            PlaceholderText = "RRGGBB", Font = Enum.Font.GothamBold,
+            TextSize = 10, TextColor3 = THEME.TextPrimary, ClearTextOnFocus = false,
+            TextXAlignment = Enum.TextXAlignment.Center,
+        }, popup)
+        corner(hexBox, 4); stroke(hexBox, THEME.Border, 1)
+
+        local SQ_W, SQ_H = 190, 100
+        local sv = new("Frame", {
+            Size = UDim2.fromOffset(SQ_W, SQ_H), Position = UDim2.fromOffset(10, 34),
+            BackgroundColor3 = Color3.fromRGB(255, 0, 0), BorderSizePixel = 0,
+            ClipsDescendants = true,
+        }, popup)
+        corner(sv, 4)
+
+        local satOverlay = new("Frame", {
+            Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1),
+            BorderSizePixel = 0,
+        }, sv)
+        new("UIGradient", {
+            Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.new(1, 1, 1)),
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0),
+                NumberSequenceKeypoint.new(1, 1),
+            }),
+            Rotation = 0,
+        }, satOverlay)
+
+        local valOverlay = new("Frame", {
+            Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(0, 0, 0),
+            BorderSizePixel = 0,
+        }, sv)
+        new("UIGradient", {
+            Color = ColorSequence.new(Color3.new(0, 0, 0), Color3.new(0, 0, 0)),
+            Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 1),
+                NumberSequenceKeypoint.new(1, 0),
+            }),
+            Rotation = 90,
+        }, valOverlay)
+
+        stroke(sv, THEME.Border, 1)
+
+        local dot = new("Frame", {
+            Size = UDim2.fromOffset(10, 10), AnchorPoint = Vector2.new(0.5, 0.5),
+            BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 5,
+        }, sv)
+        corner(dot, 999); stroke(dot, Color3.new(0, 0, 0), 1.5)
+
+        local HUE_Y = 34 + SQ_H + 12
+        local hueHit = new("TextButton", {
+            Size = UDim2.fromOffset(SQ_W, 14), Position = UDim2.fromOffset(10, HUE_Y),
+            BackgroundTransparency = 1, Text = "", AutoButtonColor = false,
+        }, popup)
+
+        local hueBar = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 10), Position = UDim2.new(0, 0, 0.5, -5),
+            BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+        }, hueHit)
+        corner(hueBar, 999)
+
+        new("UIGradient", {
+            Color = ColorSequence.new({
+                ColorSequenceKeypoint.new(0.000, Color3.fromRGB(255, 0, 0)),
+                ColorSequenceKeypoint.new(0.167, Color3.fromRGB(255, 255, 0)),
+                ColorSequenceKeypoint.new(0.333, Color3.fromRGB(0, 255, 0)),
+                ColorSequenceKeypoint.new(0.500, Color3.fromRGB(0, 255, 255)),
+                ColorSequenceKeypoint.new(0.667, Color3.fromRGB(0, 0, 255)),
+                ColorSequenceKeypoint.new(0.833, Color3.fromRGB(255, 0, 255)),
+                ColorSequenceKeypoint.new(1.000, Color3.fromRGB(255, 0, 0)),
+            }),
+        }, hueBar)
+
+        local hueKnob = new("Frame", {
+            Size = UDim2.fromOffset(6, 14), AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.new(0, 0, 0.5, 0),
+            BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 5,
+        }, hueBar)
+        corner(hueKnob, 3); stroke(hueKnob, Color3.new(0, 0, 0), 1)
+
+        local prevBar = new("Frame", {
+            Size = UDim2.fromOffset(SQ_W, 10), Position = UDim2.fromOffset(10, HUE_Y + 22),
+            BackgroundColor3 = hexToCol(currentHex), BorderSizePixel = 0,
+        }, popup)
+        corner(prevBar, 999); stroke(prevBar, THEME.Border, 1)
+
+        local h, s, v = Color3.toHSV(hexToCol(currentHex))
+
+        local function updateAll()
+            sv.BackgroundColor3 = Color3.fromHSV(h, 1, 1)
+            dot.Position = UDim2.new(s, 0, 1 - v, 0)
+            hueKnob.Position = UDim2.new(h, 0, 0.5, 0)
+            local col = Color3.fromHSV(h, s, v)
+            local r = math.floor(col.R * 255 + 0.5)
+            local g = math.floor(col.G * 255 + 0.5)
+            local b = math.floor(col.B * 255 + 0.5)
+            prevBar.BackgroundColor3 = col
+            preview.BackgroundColor3 = col
+            currentHex = string.format("%02X%02X%02X", r, g, b)
+            hexLbl.Text = currentHex:sub(1, 3)
+            if not hexBox:IsFocused() then hexBox.Text = currentHex end
+            if callback then callback("#" .. currentHex) end
+        end
+
+        local svDrag = false
+        local function updateSVFromPos(mx, my)
+            local relX = math.clamp((mx - sv.AbsolutePosition.X) / sv.AbsoluteSize.X, 0, 1)
+            local relY = math.clamp((my - sv.AbsolutePosition.Y) / sv.AbsoluteSize.Y, 0, 1)
+            s = relX
+            v = 1 - relY
+            updateAll()
+        end
+
+        local svClick = new("TextButton", {
+            Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+            Text = "", ZIndex = 6,
+        }, sv)
+        svClick.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                svDrag = true
+                updateSVFromPos(input.Position.X, input.Position.Y)
+            end
+        end)
+        table.insert(popupConnections, UserInputService.InputChanged:Connect(function(input)
+            if svDrag and input.UserInputType == Enum.UserInputType.MouseMovement then
+                updateSVFromPos(input.Position.X, input.Position.Y)
+            end
+        end))
+        table.insert(popupConnections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then svDrag = false end
+        end))
+
+        local hDrag = false
+        local function updateHueFromX(x)
+            local rel = math.clamp((x - hueBar.AbsolutePosition.X) / hueBar.AbsoluteSize.X, 0, 1)
+            h = rel
+            updateAll()
+        end
+
+        hueHit.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then
+                hDrag = true
+                updateHueFromX(input.Position.X)
+            end
+        end)
+        table.insert(popupConnections, UserInputService.InputChanged:Connect(function(input)
+            if hDrag and input.UserInputType == Enum.UserInputType.MouseMovement then
+                updateHueFromX(input.Position.X)
+            end
+        end))
+        table.insert(popupConnections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 then hDrag = false end
+        end))
+
+        hexBox.FocusLost:Connect(function()
+            local col = parseHex(hexBox.Text)
+            if col then
+                h, s, v = Color3.toHSV(col)
+                updateAll()
+            else
+                hexBox.Text = currentHex
+            end
+        end)
+
+        updateAll()
+        self.OpenPopups[popup] = { closeFn = closePopup }
+    end
+
+    preview.MouseButton1Click:Connect(openPopup)
+    if callback then callback("#" .. currentHex) end
+
+    table.insert(self.RegisteredRows, { Frame = row, Name = searchName, Page = cardPage })
 
     return {
-        Get = function() return currentHex end,
+        Get = function() return "#" .. currentHex end,
         Set = function(_, hex)
-            currentHex = hex; swatch.BackgroundColor3 = toColor(hex)
+            currentHex = hex:gsub("#", ""):upper()
+            preview.BackgroundColor3 = hexToCol(currentHex)
+            hexLbl.Text = currentHex:sub(1, 3)
         end,
         Row = row,
     }
